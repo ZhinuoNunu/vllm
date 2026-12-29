@@ -347,7 +347,9 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             .to(x.dtype)
         )
 
-    def forward(self, x, positions, *, prefill_rope=None, fia_tiling=None):
+    def forward(
+        self, x, positions, *, prefill_rope=None, fia_tiling=None, decode_rope=None
+    ):
         cfg = self.cfg
         context = get_forward_context()
         meta = context.attn_metadata
@@ -401,7 +403,10 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             )
         else:
             slots = state_table.int().contiguous()
-        if graph:
+        rotary = None
+        if graph and decode_rope is not None:
+            positions, flags, rotary = decode_rope[id(state)]
+        elif graph:
             live = slots
             if self.checkpoint_all:
                 live = _mome_slots(
@@ -446,7 +451,6 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         # Only eager prefills use the same unmasked prefix of the backbone's
         # positions. In graphs the live-slot mask can differ between layers.
         key = None
-        rotary = None
         if (
             prefill_rope is not None
             and paged
@@ -546,10 +550,22 @@ class FlashBlock(nn.Module):
                 cfg, config.parallel_config, config.quant_config, prefix + ".mlp"
             )
 
-    def forward(self, streams, positions, *, prefill_rope=None, fia_tiling=None):
+    def forward(
+        self,
+        streams,
+        positions,
+        *,
+        prefill_rope=None,
+        fia_tiling=None,
+        decode_rope=None,
+    ):
         x, post, mix = self.attn_mhc_module(streams)
         x = self.input_layernorm(x)
-        if fia_tiling is not None:
+        if decode_rope is not None:
+            y = self.self_attn(
+                x, positions, fia_tiling=fia_tiling, decode_rope=decode_rope
+            )
+        elif fia_tiling is not None:
             y = self.self_attn(x, positions, fia_tiling=fia_tiling)
         elif prefill_rope is None:
             y = self.self_attn(x, positions)
@@ -598,6 +614,14 @@ class FlashBackbone(nn.Module):
         self.config = cfg = config.model_config.hf_text_config
         extra = getattr(config, "additional_config", None) or {}
         self.share_prefill_rope = extra.get("openpangu_share_prefill_rope") is True
+        self.batch_decode_rope = (
+            extra.get("openpangu_batch_decode_rope") is True
+            and extra.get("openpangu_paged_mla") is True
+            and config.scheduler_config.async_scheduling is False
+            and config.parallel_config.tensor_parallel_size == 4
+            and config.cache_config.enable_prefix_caching is False
+            and config.cache_config.mamba_cache_mode == "none"
+        )
         self.share_fia_tiling = (
             extra.get("openpangu_omni_fia") is True
             and extra.get("openpangu_share_fia_tiling") is True
@@ -611,6 +635,61 @@ class FlashBackbone(nn.Module):
         )
         self.merge_mhc_module = OpenPanguMHC(cfg, merge=True)
         self.norm = RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+
+    def _prepare_decode_rope(self, x, positions, meta):
+        # FULL pads 5-8 requests to 32 rows. Even equal slots may diverge
+        # on replay, so only merge layers bound to the same live state view.
+        if (
+            not isinstance(meta, dict)
+            or len(self.layers) != 46
+            or x.dtype != torch.bfloat16
+            or x.device != positions.device
+            or positions.shape != (32,)
+            or positions.dtype != torch.long
+            or not positions.is_contiguous()
+        ):
+            return None
+        first = self.layers[0].self_attn
+        backend = first.paged_mla
+        prepare = getattr(backend, "prepare_decode_rope", None)
+        if prepare is None:
+            return None
+        cfg = first.cfg
+        theta = getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"]
+        sources = {}
+        for layer in self.layers:
+            attn = layer.self_attn
+            cfg = attn.cfg
+            state = meta.get(attn.mome.prefix)
+            prefills = getattr(meta.get(attn.prefix), "num_prefills", None)
+            if (
+                type(prefills) is not int
+                or prefills != 0
+                or type(attn.paged_mla) is not type(backend)
+                or len(attn.kv_cache) != 3
+                or attn.max_model_len != 131072
+                or attn.decode_width != 4
+                or attn.mome_block_size != 128
+                or attn.checkpoint_all
+                or cfg.qk_rope_head_dim != 64
+                or cfg.rope_interleave is not False
+                or (
+                    getattr(cfg, "rope_theta", None)
+                    or cfg.rope_parameters["rope_theta"]
+                )
+                != theta
+                or not isinstance(state, torch.Tensor)
+                or state.shape != (8,)
+                or state.dtype != torch.int32
+                or state.device != positions.device
+                or not state.is_contiguous()
+            ):
+                return None
+            sources[id(state)] = state
+        if len(sources) != 17:
+            return None
+        rows = prepare(positions, tuple(sources.values()), theta)
+        return None if rows is None else dict(zip(sources, rows, strict=True))
 
     def forward(self, x, positions):
         streams = x.unsqueeze(1).expand(-1, self.config.mhc_num_stream, -1)
@@ -629,8 +708,21 @@ class FlashBackbone(nn.Module):
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
         ):
             fia_tiling = {}
+        decode_rope = None
+        if (
+            getattr(self, "batch_decode_rope", False)
+            and len(x) == 32
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        ):
+            decode_rope = self._prepare_decode_rope(
+                x, positions, get_forward_context().attn_metadata
+            )
         for layer in self.layers:
-            if fia_tiling is not None:
+            if decode_rope is not None:
+                streams = layer(
+                    streams, positions, fia_tiling=fia_tiling, decode_rope=decode_rope
+                )
+            elif fia_tiling is not None:
                 streams = layer(streams, positions, fia_tiling=fia_tiling)
             elif prefill_rope is None:
                 streams = layer(streams, positions)
