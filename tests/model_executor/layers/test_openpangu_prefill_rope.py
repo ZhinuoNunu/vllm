@@ -164,3 +164,54 @@ def test_full_prefill_budget(run):
     out = model.FlashBackbone.forward(backbone, x, positions)
     assert len(calls) == 1
     assert torch.equal(out[:, 0], positions.float())
+
+
+@pytest.mark.parametrize("mode", ["none", "align", "all"])
+def test_fia_tiling_forward_scope(run, mode):
+    backbone, _, ctx, calls, _ = run
+    ctx.cudagraph_runtime_mode = model.CUDAGraphMode.FULL
+    positions = torch.arange(639, 671)
+    x = torch.zeros(32, 2)
+    state = torch.ones(8) if mode == "none" else torch.ones(8, 6)
+    other = state.clone()
+    other[0] = 0
+    ctx.attn_metadata.update(state=state, other=other)
+    seen = []
+
+    class Backend(Paged):
+        supports_fia_tiling = True
+
+        def __call__(self, *args, fia_tiling=None):
+            seen.append((fia_tiling, args[3][3].item()))
+            return super().__call__(*args)
+
+    for i, layer in enumerate(backbone.layers):
+        attn = layer.self_attn
+        attn.mome_block_size = 128
+        attn.window = 512
+        attn.decode_width = 4
+        attn.checkpoint_all = mode == "all"
+        attn.conv = lambda op, t, *a, **kw: t
+        attn.mome.prefix = "other" if i == 2 else "state"
+        # An old backend with no keyword support skips the first producer.
+        if i:
+            attn.paged_mla = Backend(calls)
+
+    def forward():
+        seen.clear()
+        return model.FlashBackbone.forward(backbone, x, positions)
+
+    ref = forward()
+    assert seen == [(None, 642), (None, 0), (None, 642)]
+    backbone.share_fia_tiling = True
+    assert torch.equal(forward(), ref)
+    first = seen[0][0]
+    assert first is not None and first is seen[2][0] and first is not seen[1][0]
+    positions.add_(1)
+    other.fill_(1)
+    forward()
+    assert first is not seen[0][0] and seen[0][0] is not seen[1][0]
+    assert [end for _, end in seen] == [643] * 3
+    backbone.layers[3].self_attn.window = 2048
+    forward()
+    assert seen[2][0] is None

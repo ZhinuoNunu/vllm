@@ -347,7 +347,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             .to(x.dtype)
         )
 
-    def forward(self, x, positions, *, prefill_rope=None):
+    def forward(self, x, positions, *, prefill_rope=None, fia_tiling=None):
         cfg = self.cfg
         context = get_forward_context()
         meta = context.attn_metadata
@@ -374,8 +374,21 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             offsets = m.query_start_loc[: batch + 1].int()
         pad = len(x) - count
         x = x[:count]
+        # FULL masks positions per MoME group. Only the same two unsliced
+        # inputs and slot semantics guarantee equal lengths on every replay.
+        state = meta[self.mome.prefix]
+        tiling = None
+        if (
+            fia_tiling is not None
+            and graph
+            and self.decode_width == 4
+            and self.window == 512
+            and getattr(self.paged_mla, "supports_fia_tiling", False) is True
+        ):
+            source = (positions, state, self.mome_block_size, self.checkpoint_all)
+            tiling = fia_tiling.setdefault(source, {})
         positions = positions[:count]
-        state_table = meta[self.mome.prefix][:batch]
+        state_table = state[:batch]
         if self.checkpoint_all:
             # Read the preceding committed page and write every touched
             # column inside the kernel, including speculative crossings.
@@ -468,9 +481,11 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         kv = self.kv_a_layernorm(conv(1, self.compresskv_conv, kv))
         kr = rotate(kr.unsqueeze(1), phase, cfg.rope_interleave).squeeze(1)
         if paged:
-            attended = self.paged_mla(
-                self, m, x, positions, q, qn, qr, kv, kr, phase, graph
-            )
+            args = (self, m, x, positions, q, qn, qr, kv, kr, phase, graph)
+            if tiling is None:
+                attended = self.paged_mla(*args)
+            else:
+                attended = self.paged_mla(*args, fia_tiling=tiling)
             out = conv(2, self.o_conv, attended)
             return self.o_proj(F.pad(out, (0, 0, 0, pad)))[0]
         outputs = []
@@ -531,10 +546,12 @@ class FlashBlock(nn.Module):
                 cfg, config.parallel_config, config.quant_config, prefix + ".mlp"
             )
 
-    def forward(self, streams, positions, *, prefill_rope=None):
+    def forward(self, streams, positions, *, prefill_rope=None, fia_tiling=None):
         x, post, mix = self.attn_mhc_module(streams)
         x = self.input_layernorm(x)
-        if prefill_rope is None:
+        if fia_tiling is not None:
+            y = self.self_attn(x, positions, fia_tiling=fia_tiling)
+        elif prefill_rope is None:
             y = self.self_attn(x, positions)
         else:
             y = self.self_attn(x, positions, prefill_rope=prefill_rope)
@@ -581,6 +598,10 @@ class FlashBackbone(nn.Module):
         self.config = cfg = config.model_config.hf_text_config
         extra = getattr(config, "additional_config", None) or {}
         self.share_prefill_rope = extra.get("openpangu_share_prefill_rope") is True
+        self.share_fia_tiling = (
+            extra.get("openpangu_omni_fia") is True
+            and extra.get("openpangu_share_fia_tiling") is True
+        )
         self.embed_tokens = VocabParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size, prefix=prefix + ".embed_tokens"
         )
@@ -601,8 +622,17 @@ class FlashBackbone(nn.Module):
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
         ):
             prefill_rope = {}
+        fia_tiling = None
+        if (
+            getattr(self, "share_fia_tiling", False)
+            and len(x) == 32
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+        ):
+            fia_tiling = {}
         for layer in self.layers:
-            if prefill_rope is None:
+            if fia_tiling is not None:
+                streams = layer(streams, positions, fia_tiling=fia_tiling)
+            elif prefill_rope is None:
                 streams = layer(streams, positions)
             else:
                 streams = layer(streams, positions, prefill_rope=prefill_rope)
