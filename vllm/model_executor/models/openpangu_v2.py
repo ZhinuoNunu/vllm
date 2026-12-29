@@ -347,7 +347,7 @@ class FlashMLA(nn.Module, AttentionLayerBase):
             .to(x.dtype)
         )
 
-    def forward(self, x, positions):
+    def forward(self, x, positions, *, prefill_rope=None):
         cfg = self.cfg
         context = get_forward_context()
         meta = context.attn_metadata
@@ -430,13 +430,37 @@ class FlashMLA(nn.Module, AttentionLayerBase):
         theta = getattr(cfg, "rope_theta", None) or cfg.rope_parameters["rope_theta"]
         # Two-plane reference attention slices the raw phase for each chunk.
         # Only the paged backend can substitute its native rotary payload.
-        phase, rotate = self.paged_mla.prepare_rotary(
-            positions,
-            theta,
-            r,
-            cfg.rope_interleave,
-            self.max_model_len if paged else None,
-        )
+        # Only eager prefills use the same unmasked prefix of the backbone's
+        # positions. In graphs the live-slot mask can differ between layers.
+        key = None
+        rotary = None
+        if (
+            prefill_rope is not None
+            and paged
+            and not graph
+            and getattr(m, "num_prefills", 0) > 0
+            and getattr(m, "num_decodes", None) == 0
+        ):
+            key = (
+                type(self.paged_mla),
+                len(positions),
+                theta,
+                r,
+                cfg.rope_interleave,
+                self.max_model_len,
+            )
+            rotary = prefill_rope.get(key)
+        if rotary is None:
+            rotary = self.paged_mla.prepare_rotary(
+                positions,
+                theta,
+                r,
+                cfg.rope_interleave,
+                self.max_model_len if paged else None,
+            )
+            if key is not None:
+                prefill_rope[key] = rotary
+        phase, rotate = rotary
         q = self.q_a_layernorm(conv(0, self.qa_conv, self.q_a_proj(x)))
         qn, qr = self.q_b_proj(q)[0].view(-1, self.n, d + r).split((d, r), -1)
         qr = rotate(qr, phase, cfg.rope_interleave)
@@ -507,14 +531,37 @@ class FlashBlock(nn.Module):
                 cfg, config.parallel_config, config.quant_config, prefix + ".mlp"
             )
 
-    def forward(self, streams, positions):
+    def forward(self, streams, positions, *, prefill_rope=None):
         x, post, mix = self.attn_mhc_module(streams)
-        y = self.self_attn(self.input_layernorm(x), positions)
-        streams = self.attn_mhc_module.expand(
-            streams, self.post_attention_layernorm(y), post, mix
-        )
-        x, post, mix = self.mlp_mhc_module(streams)
-        y = self.mlp(self.pre_mlp_layernorm(x))
+        x = self.input_layernorm(x)
+        if prefill_rope is None:
+            y = self.self_attn(x, positions)
+        else:
+            y = self.self_attn(x, positions, prefill_rope=prefill_rope)
+        # Only the target block has this boundary. Let the backend prepare
+        # immutable weights before capture, then fuse only for verification.
+        post_pre = getattr(self.mlp_mhc_module, "try_post_pre", None)
+        fused = None
+        if post_pre is not None and self.self_attn.decode_width == 4:
+            mode = getattr(get_forward_context(), "cudagraph_runtime_mode", None)
+            fused = post_pre(
+                y,
+                streams,
+                post,
+                mix,
+                self.post_attention_layernorm,
+                self.pre_mlp_layernorm,
+                verify=mode == CUDAGraphMode.FULL,
+            )
+        if fused is None:
+            streams = self.attn_mhc_module.expand(
+                streams, self.post_attention_layernorm(y), post, mix
+            )
+            x, post, mix = self.mlp_mhc_module(streams)
+            x = self.pre_mlp_layernorm(x)
+        else:
+            x, post, mix, streams = fused
+        y = self.mlp(x)
         streams = self.mlp_mhc_module.expand(
             streams, self.post_mlp_layernorm(y), post, mix
         )
@@ -532,6 +579,8 @@ class FlashBackbone(nn.Module):
     def __init__(self, config, prefix):
         super().__init__()
         self.config = cfg = config.model_config.hf_text_config
+        extra = getattr(config, "additional_config", None) or {}
+        self.share_prefill_rope = extra.get("openpangu_share_prefill_rope") is True
         self.embed_tokens = VocabParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size, prefix=prefix + ".embed_tokens"
         )
@@ -544,8 +593,19 @@ class FlashBackbone(nn.Module):
 
     def forward(self, x, positions):
         streams = x.unsqueeze(1).expand(-1, self.config.mhc_num_stream, -1)
+        # Runner buffers are reused between steps. Never retain gathered rows
+        # on the module or cache them by the positions tensor's address.
+        prefill_rope = None
+        if (
+            self.share_prefill_rope
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        ):
+            prefill_rope = {}
         for layer in self.layers:
-            streams = layer(streams, positions)
+            if prefill_rope is None:
+                streams = layer(streams, positions)
+            else:
+                streams = layer(streams, positions, prefill_rope=prefill_rope)
         return self.norm(self.merge_mhc_module(streams))
 
 
